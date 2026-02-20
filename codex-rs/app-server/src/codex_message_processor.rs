@@ -6264,9 +6264,14 @@ async fn handle_pending_thread_resume_request(
     let mut status = thread_watch_manager
         .loaded_status_for_thread(&thread.id)
         .await;
-    if active_turn.is_some() && matches!(status, ThreadStatus::Idle) {
+    let has_in_progress_turn = thread
+        .turns
+        .iter()
+        .any(|turn| matches!(turn.status, TurnStatus::InProgress));
+    if matches!(status, ThreadStatus::Idle) && (active_turn.is_some() || has_in_progress_turn) {
         // `turn/started` can be observed before the thread-watch runtime flips to active.
-        // For running-thread resume responses, an active turn snapshot is authoritative.
+        // For running-thread resume responses, treat either an active-turn snapshot or an
+        // in-progress turn in the loaded thread payload as authoritative.
         status = ThreadStatus::Active {
             active_flags: vec![],
         };
