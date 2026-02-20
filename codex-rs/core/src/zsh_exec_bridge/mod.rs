@@ -5,9 +5,13 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 #[cfg(unix)]
+use crate::config::Permissions;
+#[cfg(unix)]
 use crate::error::CodexErr;
 #[cfg(unix)]
 use crate::error::SandboxErr;
+#[cfg(unix)]
+use crate::protocol::AskForApproval;
 #[cfg(unix)]
 use crate::protocol::EventMsg;
 #[cfg(unix)]
@@ -30,6 +34,10 @@ use serde::Serialize;
 use std::io::Read;
 #[cfg(unix)]
 use std::io::Write;
+#[cfg(unix)]
+use std::path::Component;
+#[cfg(unix)]
+use std::path::Path;
 #[cfg(unix)]
 use std::time::Instant;
 #[cfg(unix)]
@@ -348,6 +356,24 @@ impl ZshExecBridge {
         } else {
             argv.clone()
         };
+        let approval_cwd = PathBuf::from(&cwd);
+        let matched_skill_permissions =
+            find_matching_turn_skill_prefix_permissions(turn, &command_for_approval, &approval_cwd);
+        let approval_reason = match (matched_skill_permissions.as_ref(), approval_reason) {
+            (Some(skill_permissions), Some(reason))
+                if skill_permissions.approval_policy.value() != AskForApproval::Never =>
+            {
+                Some(format!(
+                    "selected skill script requires approval (zsh fork subcommand). {reason}"
+                ))
+            }
+            (Some(skill_permissions), None)
+                if skill_permissions.approval_policy.value() != AskForApproval::Never =>
+            {
+                Some("selected skill script requires approval (zsh fork subcommand)".to_string())
+            }
+            (_, reason) => reason,
+        };
 
         let approval_id = Uuid::new_v4().to_string();
         let decision = session
@@ -356,7 +382,7 @@ impl ZshExecBridge {
                 call_id.to_string(),
                 Some(approval_id),
                 command_for_approval,
-                PathBuf::from(cwd),
+                approval_cwd,
                 approval_reason,
                 None,
                 None::<ExecPolicyAmendment>,
@@ -414,6 +440,66 @@ impl ZshExecBridge {
 
         Ok(output)
     }
+}
+
+#[cfg(unix)]
+fn find_matching_turn_skill_prefix_permissions(
+    turn: &crate::codex::TurnContext,
+    command: &[String],
+    cwd: &Path,
+) -> Option<Permissions> {
+    let normalized_command = normalize_command_for_skill_prefix_match(command, cwd);
+    let registry = turn
+        .skill_prefix_permissions
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    registry
+        .iter()
+        .filter(|(prefix, _)| prefix_matches_command(prefix, &normalized_command))
+        .max_by_key(|(prefix, _)| prefix.len())
+        .map(|(_, permissions)| permissions.clone())
+}
+
+#[cfg(unix)]
+fn normalize_command_for_skill_prefix_match(command: &[String], cwd: &Path) -> Vec<String> {
+    if command.is_empty() {
+        return Vec::new();
+    }
+
+    let mut normalized = command.to_vec();
+    let program = PathBuf::from(&normalized[0]);
+    let absolute = if program.is_absolute() {
+        program
+    } else {
+        cwd.join(program)
+    };
+    let normalized_program = normalize_lexically(&absolute);
+    let canonicalized = dunce::canonicalize(&normalized_program).unwrap_or(normalized_program);
+    normalized[0] = canonicalized.to_string_lossy().to_string();
+    normalized
+}
+
+#[cfg(unix)]
+fn prefix_matches_command(prefix: &[String], command: &[String]) -> bool {
+    !prefix.is_empty() && command.len() >= prefix.len() && command[..prefix.len()] == *prefix
+}
+
+#[cfg(unix)]
+fn normalize_lexically(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::RootDir | Component::Prefix(_) | Component::Normal(_) => {
+                normalized.push(component.as_os_str());
+            }
+        }
+    }
+    normalized
 }
 
 pub fn maybe_run_zsh_exec_wrapper_mode() -> anyhow::Result<bool> {
@@ -542,6 +628,7 @@ async fn write_json_line<W: tokio::io::AsyncWrite + Unpin, T: Serialize>(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use pretty_assertions::assert_eq;
 
     #[test]
     fn parse_wrapper_request_line_rejects_malformed_json() {
@@ -550,5 +637,34 @@ mod tests {
             panic!("expected ToolError::Rejected");
         };
         assert!(message.starts_with("parse wrapper request payload:"));
+    }
+
+    #[test]
+    fn prefix_matches_command_requires_non_empty_prefix_and_prefix_match() {
+        assert!(!prefix_matches_command(&[], &["/tmp/x".to_string()]));
+        assert!(prefix_matches_command(
+            &["/tmp/x".to_string()],
+            &["/tmp/x".to_string(), "--flag".to_string()]
+        ));
+        assert!(!prefix_matches_command(
+            &["/tmp/x".to_string(), "--a".to_string()],
+            &["/tmp/x".to_string(), "--b".to_string()]
+        ));
+    }
+
+    #[test]
+    fn normalize_command_for_skill_prefix_match_normalizes_relative_program_from_cwd() {
+        let cwd = PathBuf::from("/tmp/demo");
+        let normalized = normalize_command_for_skill_prefix_match(
+            &[
+                "./scripts/../scripts/run.sh".to_string(),
+                "--flag".to_string(),
+            ],
+            &cwd,
+        );
+        assert_eq!(
+            vec!["/tmp/demo/scripts/run.sh".to_string(), "--flag".to_string()],
+            normalized
+        );
     }
 }
