@@ -135,6 +135,27 @@ pub struct HookEventAfterToolUse {
     pub output_preview: String,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HookApprovalKind {
+    Command,
+    ApplyPatch,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub struct HookEventApprovalRequested {
+    pub turn_id: String,
+    pub call_id: String,
+    pub approval_id: String,
+    pub approval_kind: HookApprovalKind,
+    pub reason: Option<String>,
+    pub command: Option<Vec<String>>,
+    pub cwd: Option<String>,
+    pub changed_paths: Option<Vec<String>>,
+    pub grant_root: Option<String>,
+}
+
 fn serialize_triggered_at<S>(value: &DateTime<Utc>, serializer: S) -> Result<S::Ok, S::Error>
 where
     S: Serializer,
@@ -153,6 +174,10 @@ pub enum HookEvent {
         #[serde(flatten)]
         event: HookEventAfterToolUse,
     },
+    ApprovalRequested {
+        #[serde(flatten)]
+        event: HookEventApprovalRequested,
+    },
 }
 
 #[cfg(test)]
@@ -167,7 +192,9 @@ mod tests {
     use serde_json::json;
 
     use super::HookEvent;
+    use super::HookApprovalKind;
     use super::HookEventAfterAgent;
+    use super::HookEventApprovalRequested;
     use super::HookEventAfterToolUse;
     use super::HookPayload;
     use super::HookToolInput;
@@ -278,6 +305,53 @@ mod tests {
                 "sandbox": "none",
                 "sandbox_policy": "danger-full-access",
                 "output_preview": "ok",
+            },
+        });
+
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn approval_requested_payload_serializes_stable_wire_shape() {
+        let session_id = ThreadId::new();
+        let payload = HookPayload {
+            session_id,
+            cwd: PathBuf::from("tmp"),
+            triggered_at: Utc
+                .with_ymd_and_hms(2025, 1, 1, 0, 0, 0)
+                .single()
+                .expect("valid timestamp"),
+            hook_event: HookEvent::ApprovalRequested {
+                event: HookEventApprovalRequested {
+                    turn_id: "turn-3".to_string(),
+                    call_id: "call-3".to_string(),
+                    approval_id: "approval-3".to_string(),
+                    approval_kind: HookApprovalKind::Command,
+                    reason: Some("requires approval".to_string()),
+                    command: Some(vec!["rm".to_string(), "-rf".to_string(), "/tmp".to_string()]),
+                    cwd: Some("/tmp".to_string()),
+                    changed_paths: None,
+                    grant_root: None,
+                },
+            },
+        };
+
+        let actual = serde_json::to_value(payload).expect("serialize hook payload");
+        let expected = json!({
+            "session_id": session_id.to_string(),
+            "cwd": "tmp",
+            "triggered_at": "2025-01-01T00:00:00Z",
+            "hook_event": {
+                "event_type": "approval_requested",
+                "turn_id": "turn-3",
+                "call_id": "call-3",
+                "approval_id": "approval-3",
+                "approval_kind": "command",
+                "reason": "requires approval",
+                "command": ["rm", "-rf", "/tmp"],
+                "cwd": "/tmp",
+                "changed_paths": null,
+                "grant_root": null,
             },
         });
 

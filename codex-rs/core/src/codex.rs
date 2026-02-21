@@ -41,8 +41,11 @@ use crate::turn_metadata::TurnMetadataState;
 use crate::util::error_or_panic;
 use async_channel::Receiver;
 use async_channel::Sender;
+use codex_hooks::ConfiguredHook;
+use codex_hooks::HookApprovalKind;
 use codex_hooks::HookEvent;
 use codex_hooks::HookEventAfterAgent;
+use codex_hooks::HookEventApprovalRequested;
 use codex_hooks::HookPayload;
 use codex_hooks::HookResult;
 use codex_hooks::Hooks;
@@ -1305,6 +1308,33 @@ impl Session {
             ),
             hooks: Hooks::new(HooksConfig {
                 legacy_notify_argv: config.notify.clone(),
+                after_agent: config
+                    .hooks
+                    .after_agent
+                    .iter()
+                    .map(|hook| ConfiguredHook {
+                        name: hook.name.clone(),
+                        argv: hook.command.clone(),
+                    })
+                    .collect(),
+                after_tool_use: config
+                    .hooks
+                    .after_tool_use
+                    .iter()
+                    .map(|hook| ConfiguredHook {
+                        name: hook.name.clone(),
+                        argv: hook.command.clone(),
+                    })
+                    .collect(),
+                approval_requested: config
+                    .hooks
+                    .approval_requested
+                    .iter()
+                    .map(|hook| ConfiguredHook {
+                        name: hook.name.clone(),
+                        argv: hook.command.clone(),
+                    })
+                    .collect(),
             }),
             rollout: Mutex::new(rollout_recorder),
             user_shell: Arc::new(default_shell),
@@ -2223,6 +2253,52 @@ impl Session {
         //  command-level approvals use `call_id`.
         // `approval_id` is only present for subcommand callbacks (execve intercept)
         let effective_approval_id = approval_id.clone().unwrap_or_else(|| call_id.clone());
+        let hook_outcomes = self
+            .hooks()
+            .dispatch(HookPayload {
+                session_id: self.conversation_id,
+                cwd: turn_context.cwd.clone(),
+                triggered_at: chrono::Utc::now(),
+                hook_event: HookEvent::ApprovalRequested {
+                    event: HookEventApprovalRequested {
+                        turn_id: turn_context.sub_id.clone(),
+                        call_id: call_id.clone(),
+                        approval_id: effective_approval_id.clone(),
+                        approval_kind: HookApprovalKind::Command,
+                        reason: reason.clone(),
+                        command: Some(command.clone()),
+                        cwd: Some(cwd.display().to_string()),
+                        changed_paths: None,
+                        grant_root: None,
+                    },
+                },
+            })
+            .await;
+        for hook_outcome in hook_outcomes {
+            let hook_name = hook_outcome.hook_name;
+            match hook_outcome.result {
+                HookResult::Success => {}
+                HookResult::FailedContinue(error) => {
+                    warn!(
+                        turn_id = %turn_context.sub_id,
+                        approval_id = %effective_approval_id,
+                        hook_name = %hook_name,
+                        error = %error,
+                        "approval_requested hook failed; continuing"
+                    );
+                }
+                HookResult::FailedAbort(error) => {
+                    warn!(
+                        turn_id = %turn_context.sub_id,
+                        approval_id = %effective_approval_id,
+                        hook_name = %hook_name,
+                        error = %error,
+                        "approval_requested hook failed; denying approval"
+                    );
+                    return ReviewDecision::Denied;
+                }
+            }
+        }
         // Add the tx_approve callback to the map before sending the request.
         let (tx_approve, rx_approve) = oneshot::channel();
         let prev_entry = {
@@ -2263,6 +2339,59 @@ impl Session {
         reason: Option<String>,
         grant_root: Option<PathBuf>,
     ) -> oneshot::Receiver<ReviewDecision> {
+        let mut changed_paths = changes
+            .keys()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>();
+        changed_paths.sort();
+        let hook_outcomes = self
+            .hooks()
+            .dispatch(HookPayload {
+                session_id: self.conversation_id,
+                cwd: turn_context.cwd.clone(),
+                triggered_at: chrono::Utc::now(),
+                hook_event: HookEvent::ApprovalRequested {
+                    event: HookEventApprovalRequested {
+                        turn_id: turn_context.sub_id.clone(),
+                        call_id: call_id.clone(),
+                        approval_id: call_id.clone(),
+                        approval_kind: HookApprovalKind::ApplyPatch,
+                        reason: reason.clone(),
+                        command: None,
+                        cwd: None,
+                        changed_paths: Some(changed_paths),
+                        grant_root: grant_root.as_ref().map(|path| path.display().to_string()),
+                    },
+                },
+            })
+            .await;
+        for hook_outcome in hook_outcomes {
+            let hook_name = hook_outcome.hook_name;
+            match hook_outcome.result {
+                HookResult::Success => {}
+                HookResult::FailedContinue(error) => {
+                    warn!(
+                        turn_id = %turn_context.sub_id,
+                        call_id = %call_id,
+                        hook_name = %hook_name,
+                        error = %error,
+                        "approval_requested hook failed; continuing"
+                    );
+                }
+                HookResult::FailedAbort(error) => {
+                    warn!(
+                        turn_id = %turn_context.sub_id,
+                        call_id = %call_id,
+                        hook_name = %hook_name,
+                        error = %error,
+                        "approval_requested hook failed; denying approval"
+                    );
+                    let (tx_approve, rx_approve) = oneshot::channel();
+                    tx_approve.send(ReviewDecision::Denied).ok();
+                    return rx_approve;
+                }
+            }
+        }
         // Add the tx_approve callback to the map before sending the request.
         let (tx_approve, rx_approve) = oneshot::channel();
         let approval_id = call_id.clone();
@@ -7412,6 +7541,33 @@ mod tests {
             ),
             hooks: Hooks::new(HooksConfig {
                 legacy_notify_argv: config.notify.clone(),
+                after_agent: config
+                    .hooks
+                    .after_agent
+                    .iter()
+                    .map(|hook| ConfiguredHook {
+                        name: hook.name.clone(),
+                        argv: hook.command.clone(),
+                    })
+                    .collect(),
+                after_tool_use: config
+                    .hooks
+                    .after_tool_use
+                    .iter()
+                    .map(|hook| ConfiguredHook {
+                        name: hook.name.clone(),
+                        argv: hook.command.clone(),
+                    })
+                    .collect(),
+                approval_requested: config
+                    .hooks
+                    .approval_requested
+                    .iter()
+                    .map(|hook| ConfiguredHook {
+                        name: hook.name.clone(),
+                        argv: hook.command.clone(),
+                    })
+                    .collect(),
             }),
             rollout: Mutex::new(None),
             user_shell: Arc::new(default_user_shell()),
@@ -7568,6 +7724,33 @@ mod tests {
             ),
             hooks: Hooks::new(HooksConfig {
                 legacy_notify_argv: config.notify.clone(),
+                after_agent: config
+                    .hooks
+                    .after_agent
+                    .iter()
+                    .map(|hook| ConfiguredHook {
+                        name: hook.name.clone(),
+                        argv: hook.command.clone(),
+                    })
+                    .collect(),
+                after_tool_use: config
+                    .hooks
+                    .after_tool_use
+                    .iter()
+                    .map(|hook| ConfiguredHook {
+                        name: hook.name.clone(),
+                        argv: hook.command.clone(),
+                    })
+                    .collect(),
+                approval_requested: config
+                    .hooks
+                    .approval_requested
+                    .iter()
+                    .map(|hook| ConfiguredHook {
+                        name: hook.name.clone(),
+                        argv: hook.command.clone(),
+                    })
+                    .collect(),
             }),
             rollout: Mutex::new(None),
             user_shell: Arc::new(default_user_shell()),

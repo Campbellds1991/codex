@@ -2,12 +2,15 @@ mod registry;
 mod types;
 mod user_notification;
 
+pub use registry::ConfiguredHook;
 pub use registry::Hooks;
 pub use registry::HooksConfig;
 pub use registry::command_from_argv;
 pub use types::Hook;
+pub use types::HookApprovalKind;
 pub use types::HookEvent;
 pub use types::HookEventAfterAgent;
+pub use types::HookEventApprovalRequested;
 pub use types::HookEventAfterToolUse;
 pub use types::HookPayload;
 pub use types::HookResponse;

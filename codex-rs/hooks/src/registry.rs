@@ -4,16 +4,27 @@ use crate::types::Hook;
 use crate::types::HookEvent;
 use crate::types::HookPayload;
 use crate::types::HookResponse;
+use crate::types::HookResult;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfiguredHook {
+    pub name: Option<String>,
+    pub argv: Vec<String>,
+}
 
 #[derive(Default, Clone)]
 pub struct HooksConfig {
     pub legacy_notify_argv: Option<Vec<String>>,
+    pub after_agent: Vec<ConfiguredHook>,
+    pub after_tool_use: Vec<ConfiguredHook>,
+    pub approval_requested: Vec<ConfiguredHook>,
 }
 
 #[derive(Clone)]
 pub struct Hooks {
     after_agent: Vec<Hook>,
     after_tool_use: Vec<Hook>,
+    approval_requested: Vec<Hook>,
 }
 
 impl Default for Hooks {
@@ -26,15 +37,27 @@ impl Default for Hooks {
 // executed after specific events in the Codex lifecycle.
 impl Hooks {
     pub fn new(config: HooksConfig) -> Self {
-        let after_agent = config
+        let mut after_agent = config
             .legacy_notify_argv
             .filter(|argv| !argv.is_empty() && !argv[0].is_empty())
             .map(crate::notify_hook)
             .into_iter()
+            .collect::<Vec<_>>();
+        after_agent.extend(config.after_agent.into_iter().filter_map(configured_hook));
+        let after_tool_use = config
+            .after_tool_use
+            .into_iter()
+            .filter_map(configured_hook)
+            .collect();
+        let approval_requested = config
+            .approval_requested
+            .into_iter()
+            .filter_map(configured_hook)
             .collect();
         Self {
             after_agent,
-            after_tool_use: Vec::new(),
+            after_tool_use,
+            approval_requested,
         }
     }
 
@@ -42,6 +65,7 @@ impl Hooks {
         match hook_event {
             HookEvent::AfterAgent { .. } => &self.after_agent,
             HookEvent::AfterToolUse { .. } => &self.after_tool_use,
+            HookEvent::ApprovalRequested { .. } => &self.approval_requested,
         }
     }
 
@@ -71,6 +95,41 @@ pub fn command_from_argv(argv: &[String]) -> Option<Command> {
     Some(command)
 }
 
+fn configured_hook(configured_hook: ConfiguredHook) -> Option<Hook> {
+    if command_from_argv(&configured_hook.argv).is_none() {
+        return None;
+    }
+    let hook_name = configured_hook
+        .name
+        .or_else(|| configured_hook.argv.first().cloned())
+        .unwrap_or_else(|| "external_hook".to_string());
+    let argv = std::sync::Arc::new(configured_hook.argv);
+    Some(Hook {
+        name: hook_name,
+        func: std::sync::Arc::new(move |payload: &HookPayload| {
+            let argv = std::sync::Arc::clone(&argv);
+            Box::pin(async move {
+                let mut command = match command_from_argv(argv.as_ref().as_slice()) {
+                    Some(command) => command,
+                    None => return HookResult::Success,
+                };
+                let payload_json = match serde_json::to_string(payload) {
+                    Ok(json) => json,
+                    Err(err) => return HookResult::FailedContinue(err.into()),
+                };
+                command.arg(payload_json);
+                match command.status().await {
+                    Ok(status) if status.success() => HookResult::Success,
+                    Ok(status) => HookResult::FailedContinue(
+                        std::io::Error::other(format!("hook exited with status: {status}")).into(),
+                    ),
+                    Err(err) => HookResult::FailedContinue(err.into()),
+                }
+            })
+        }),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -91,7 +150,9 @@ mod tests {
     use tokio::time::timeout;
 
     use super::*;
+    use crate::types::HookApprovalKind;
     use crate::types::HookEventAfterAgent;
+    use crate::types::HookEventApprovalRequested;
     use crate::types::HookEventAfterToolUse;
     use crate::types::HookResult;
     use crate::types::HookToolInput;
@@ -197,6 +258,30 @@ mod tests {
         }
     }
 
+    fn approval_requested_payload(label: &str) -> HookPayload {
+        HookPayload {
+            session_id: ThreadId::new(),
+            cwd: PathBuf::from(CWD),
+            triggered_at: Utc
+                .with_ymd_and_hms(2025, 1, 1, 0, 0, 0)
+                .single()
+                .expect("valid timestamp"),
+            hook_event: HookEvent::ApprovalRequested {
+                event: HookEventApprovalRequested {
+                    turn_id: format!("turn-{label}"),
+                    call_id: format!("call-{label}"),
+                    approval_id: format!("approval-{label}"),
+                    approval_kind: HookApprovalKind::Command,
+                    reason: Some("requires approval".to_string()),
+                    command: Some(vec!["echo".to_string(), "hello".to_string()]),
+                    cwd: Some(CWD.to_string()),
+                    changed_paths: None,
+                    grant_root: None,
+                },
+            },
+        }
+    }
+
     #[test]
     fn command_from_argv_returns_none_for_empty_args() {
         assert!(command_from_argv(&[]).is_none());
@@ -229,6 +314,7 @@ mod tests {
         assert!(
             Hooks::new(HooksConfig {
                 legacy_notify_argv: Some(vec![]),
+                ..HooksConfig::default()
             })
             .after_agent
             .is_empty()
@@ -236,6 +322,7 @@ mod tests {
         assert!(
             Hooks::new(HooksConfig {
                 legacy_notify_argv: Some(vec!["".to_string()]),
+                ..HooksConfig::default()
             })
             .after_agent
             .is_empty()
@@ -243,11 +330,35 @@ mod tests {
         assert_eq!(
             Hooks::new(HooksConfig {
                 legacy_notify_argv: Some(vec!["notify-send".to_string()]),
+                ..HooksConfig::default()
             })
             .after_agent
             .len(),
             1
         );
+    }
+
+    #[test]
+    fn hooks_new_loads_configured_hooks_per_event() {
+        let hooks = Hooks::new(HooksConfig {
+            legacy_notify_argv: None,
+            after_agent: vec![ConfiguredHook {
+                name: Some("agent-hook".to_string()),
+                argv: vec!["agent_program".to_string()],
+            }],
+            after_tool_use: vec![ConfiguredHook {
+                name: Some("tool-hook".to_string()),
+                argv: vec!["tool_program".to_string()],
+            }],
+            approval_requested: vec![ConfiguredHook {
+                name: Some("approval-hook".to_string()),
+                argv: vec!["approval_program".to_string()],
+            }],
+        });
+
+        assert_eq!(hooks.after_agent.len(), 1);
+        assert_eq!(hooks.after_tool_use.len(), 1);
+        assert_eq!(hooks.approval_requested.len(), 1);
     }
 
     #[tokio::test]
@@ -320,6 +431,21 @@ mod tests {
         };
 
         let outcomes = hooks.dispatch(after_tool_use_payload("p")).await;
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].hook_name, "counting");
+        assert!(matches!(outcomes[0].result, HookResult::Success));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn dispatch_executes_approval_requested_hooks() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let hooks = Hooks {
+            approval_requested: vec![counting_success_hook(&calls, "counting")],
+            ..Hooks::default()
+        };
+
+        let outcomes = hooks.dispatch(approval_requested_payload("p")).await;
         assert_eq!(outcomes.len(), 1);
         assert_eq!(outcomes[0].hook_name, "counting");
         assert!(matches!(outcomes[0].result, HookResult::Success));

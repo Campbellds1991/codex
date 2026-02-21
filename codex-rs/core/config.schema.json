@@ -577,6 +577,53 @@
         }
       ]
     },
+    "HookCommandToml": {
+      "additionalProperties": false,
+      "properties": {
+        "command": {
+          "description": "Program + argv to execute. Codex appends one JSON payload argument.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "name": {
+          "description": "Optional stable label used in logs and hook outcomes.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "command"
+      ],
+      "type": "object"
+    },
+    "HooksToml": {
+      "additionalProperties": false,
+      "properties": {
+        "after_agent": {
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/HookCommandToml"
+          },
+          "type": "array"
+        },
+        "after_tool_use": {
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/HookCommandToml"
+          },
+          "type": "array"
+        },
+        "approval_requested": {
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/HookCommandToml"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
     "MemoriesToml": {
       "additionalProperties": false,
       "description": "Memories settings loaded from config.toml.",
@@ -1729,6 +1776,19 @@
       ],
       "default": null,
       "description": "Settings that govern if and what will be written to `~/.codex/history.jsonl`."
+    },
+    "hooks": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/HooksToml"
+        }
+      ],
+      "default": {
+        "after_agent": [],
+        "after_tool_use": [],
+        "approval_requested": []
+      },
+      "description": "Optional structured hooks grouped by lifecycle event."
     },
     "instructions": {
       "description": "System instructions.",

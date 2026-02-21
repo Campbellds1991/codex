@@ -24,6 +24,16 @@ Codex can run a notification hook when the agent finishes a turn. See the config
 
 - https://developers.openai.com/codex/config-reference
 
+## Hooks
+
+Codex supports structured hook configuration under `[hooks]` with per-event lists:
+`after_agent`, `after_tool_use`, and `approval_requested`.
+
+Each hook entry defines a `command` array (program + args) and optional `name`.
+Codex appends a JSON hook payload argument when invoking these commands.
+
+The top-level `notify` setting remains supported and keeps its legacy payload format.
+
 ## JSON Schema
 
 The generated JSON Schema for `config.toml` lives at `codex-rs/core/config.schema.json`.
